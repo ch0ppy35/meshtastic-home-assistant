@@ -8,7 +8,7 @@ import base64
 import hashlib
 from copy import deepcopy
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
 from homeassistant.core import callback
@@ -43,13 +43,15 @@ from .const import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from homeassistant.config_entries import ConfigEntry
-    from homeassistant.core import Event, HomeAssistant, _DataT
+    from homeassistant.core import Event, HomeAssistant
     from homeassistant.helpers.device_registry import DeviceInfo
     from homeassistant.helpers.entity_platform import AddEntitiesCallback, EntityPlatform
     from homeassistant.helpers.entity_registry import EntityRegistry
 
     from .data import MeshtasticConfigEntry
+
+
+PARALLEL_UPDATES = 1
 
 
 def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> Callable[[int], bool]:
@@ -83,13 +85,13 @@ async def async_setup_entry(
     should_create_node = _create_node_entity_filter_factory(config_entry)
 
     @callback
-    def _api_node_updated(event: Event[_DataT]) -> None:
-        event_data = deepcopy(event.data)
+    def _api_node_updated(event: Event) -> None:
+        event_data = cast("dict[str, Any]", deepcopy(event.data))
         config_entry_id = event_data.pop(ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID, None)
         if config_entry_id != config_entry.entry_id:
             return
-        node_id = event_data.get(ATTR_EVENT_MESHTASTIC_API_NODE, None)
-        node_info = event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, None)
+        node_id = cast("int", event_data.get(ATTR_EVENT_MESHTASTIC_API_NODE, None))
+        node_info = cast("dict[str, Any]", event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, None))
 
         if not should_create_node(node_id):
             return
@@ -99,17 +101,17 @@ async def async_setup_entry(
 
         entity = MeshtasticNodeNotify(node_id=node_id, entity_name=f"{node_info['user']['longName']}")
         registered_entity_id = entity_registry.async_get_entity_id(
-            platform.domain, platform.platform_name, entity.unique_id
+            platform.domain, platform.platform_name, cast("str", entity.unique_id)
         )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
             async_add_entities([entity])
         else:
-            existing_entity = platform.domain_entities[registered_entity_id]
+            existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
             if existing_entity.name != entity.name:
                 existing_entity.update_from(entity)
                 entity_registry.async_update_entity(registered_entity_id, name=entity.name)
 
-    hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated)
+    config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
 
 
 @callback
@@ -120,10 +122,11 @@ async def _add_node_entities(
     entity_registry: EntityRegistry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
+    """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
     nodes = await config_entry.runtime_data.client.async_get_all_nodes()
     entities = [
-        MeshtasticNodeNotify(node_id=node_id, entity_name=f"{node_info['user']['longName']}")
+        MeshtasticNodeNotify(node_id=node_id, entity_name=node_info.get("user", {}).get("longName") or str(node_id))
         for node_id, node_info in nodes.items()
         if should_create_node(node_id)
     ]
@@ -131,11 +134,13 @@ async def _add_node_entities(
     entity_registry = er.async_get(hass)
     new_entities = []
     for e in entities:
-        registered_entity_id = entity_registry.async_get_entity_id(platform.domain, platform.platform_name, e.unique_id)
+        registered_entity_id = entity_registry.async_get_entity_id(
+            platform.domain, platform.platform_name, cast("str", e.unique_id)
+        )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
             new_entities.append(e)
         else:
-            existing_entity = platform.domain_entities[registered_entity_id]
+            existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
             if existing_entity.name != e.name:
                 existing_entity.update_from(e)
                 entity_registry.async_update_entity(registered_entity_id, name=e.name)
@@ -143,10 +148,68 @@ async def _add_node_entities(
         async_add_entities(new_entities)
 
 
-def _channel_global_id(channel: Mapping[str, Any]) -> str:
+CHANNEL_UNIQUE_ID_PREFIX = "meshtastic_channel_"
+
+
+def _legacy_channel_global_id(channel: Mapping[str, Any]) -> str:
+    """Identify a channel by its key alone: the id used before channels were told apart by name."""
     h = hashlib.blake2b(key=b"global_channel_id", digest_size=16)
     h.update(base64.b64decode(channel["settings"]["psk"]))
     return base64.b32encode(h.digest()).decode().rstrip("=")
+
+
+def _channel_name(channel: Mapping[str, Any]) -> str:
+    """Name a channel for the entity: its own name, else the one its key and role stand for."""
+    settings = channel["settings"]
+    if settings["name"]:
+        return settings["name"]
+    if settings["psk"] == "AQ==":
+        return "Primary Default"
+    return "Primary" if channel["role"] == "PRIMARY" else "Secondary"
+
+
+def _channel_global_id(channel: Mapping[str, Any], channel_id: str) -> str:
+    """
+    Identify a channel by its key and its firmware channel id: its name, or the modem preset's when it has none.
+
+    The gateway is not part of the id, so one channel on several gateways is one entity.
+    """
+    h = hashlib.blake2b(key=b"global_channel_id_v2", digest_size=16)
+    h.update(base64.b64decode(channel["settings"]["psk"]))
+    h.update(b"\0")
+    h.update(channel_id.encode())
+    return base64.b32encode(h.digest()).decode().rstrip("=")
+
+
+@callback
+def _migrate_legacy_channel_unique_ids(
+    entity_registry: EntityRegistry,
+    channels: list[Mapping[str, Any]],
+    entities: list[MeshtasticChannelNotify],
+) -> None:
+    """
+    Move registry entries that carry a key-only unique id onto the key and name id, in place.
+
+    Channels sharing a key used to share one entry, so which channel an entry stands for is read from its
+    stored name, never from the channel order. An entry whose name matches no channel is left alone, as
+    for any renamed channel, and the channels get new entities.
+    """
+    by_legacy_id: dict[str, list[MeshtasticChannelNotify]] = {}
+    for channel, entity in zip(channels, entities, strict=True):
+        by_legacy_id.setdefault(_legacy_channel_global_id(channel), []).append(entity)
+
+    for legacy_id, group in by_legacy_id.items():
+        legacy_entity_id = entity_registry.async_get_entity_id(
+            "notify", DOMAIN, f"{CHANNEL_UNIQUE_ID_PREFIX}{legacy_id}"
+        )
+        if legacy_entity_id is None or (legacy_entry := entity_registry.async_get(legacy_entity_id)) is None:
+            continue
+
+        target = next((e for e in group if e.name == legacy_entry.original_name), None)
+        if target is None or entity_registry.async_get_entity_id("notify", DOMAIN, cast("str", target.unique_id)):
+            continue
+
+        entity_registry.async_update_entity(legacy_entity_id, new_unique_id=cast("str", target.unique_id))
 
 
 async def _add_channel_entities(
@@ -164,45 +227,55 @@ async def _add_channel_entities(
         return
 
     gateway = await config_entry.runtime_data.client.async_get_own_node()
-    channels = await config_entry.runtime_data.client.async_get_channels()
-    entities = [
-        MeshtasticChannelNotify(channel, gateway_node_id=gateway["num"])
-        for channel in channels
+    channels = [
+        channel
+        for channel in await config_entry.runtime_data.client.async_get_channels()
         if channel["role"] != "DISABLED"
+    ]
+    channel_ids = await config_entry.runtime_data.client.async_get_channel_ids()
+    entities = [
+        MeshtasticChannelNotify(channel, channel_ids[channel["index"]], gateway_node_id=gateway["num"])
+        for channel in channels
     ]
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
+
+    @callback
+    def _remove_gateway_routes() -> None:
+        for existing in platform.domain_entities.values():
+            if isinstance(existing, MeshtasticChannelNotify):
+                existing.remove_gateway(gateway["num"])
+
+    # A gateway that unloads or reloads may come back with other channels, so it takes its routes off entities of
+    # other gateways and the channels it has then add theirs back.
+    config_entry.async_on_unload(_remove_gateway_routes)
+    _migrate_legacy_channel_unique_ids(entity_registry, channels, entities)
     new_entities = []
     for e in entities:
-        registered_entity_id = entity_registry.async_get_entity_id(platform.domain, platform.platform_name, e.unique_id)
+        registered_entity_id = entity_registry.async_get_entity_id(
+            platform.domain, platform.platform_name, cast("str", e.unique_id)
+        )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
             new_entities.append(e)
         else:
-            existing_entity = platform.domain_entities[registered_entity_id]
+            existing_entity = cast("MeshtasticChannelNotify", platform.domain_entities[registered_entity_id])
             existing_entity.update_from(e)
 
     if new_entities:
         async_add_entities(new_entities)
 
 
-async def async_unload_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-) -> bool:
-    pass
-
-
 class MeshtasticNodeNotify(NotifyEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_icon = "mdi:radio-handheld"
+    _attr_translation_key = "mesh_node"
 
     def __init__(
         self,
         node_id: int,
         entity_name: str | None,
         device_info: DeviceInfo | None = None,
-        supported_features: NotifyEntityFeature = None,
+        supported_features: NotifyEntityFeature | None = None,
     ) -> None:
         self._node_id = node_id
         self._attr_unique_id = f"meshtastic_node_{node_id}"
@@ -232,48 +305,35 @@ class MeshtasticNodeNotify(NotifyEntity):
 
 
 class MeshtasticChannelNotify(NotifyEntity):
+    _attr_has_entity_name = True
     _attr_should_poll = False
-    _attr_icon = "mdi:forum"
     _attr_translation_key = "mesh_channel"
 
     def __init__(
         self,
         channel: Mapping[str, Any],
+        channel_id: str,
         gateway_node_id: int,
         device_info: DeviceInfo | None = None,
-        supported_features: NotifyEntityFeature = None,
+        supported_features: NotifyEntityFeature | None = None,
     ) -> None:
-        global_channel_id = _channel_global_id(channel)
+        global_channel_id = _channel_global_id(channel, channel_id)
         self._global_channel_id = global_channel_id
-        self._attr_unique_id = f"meshtastic_channel_{global_channel_id}"
+        self._attr_unique_id = f"{CHANNEL_UNIQUE_ID_PREFIX}{global_channel_id}"
         self._attr_supported_features = supported_features if supported_features is not None else NotifyEntityFeature(0)
         self._attr_device_info = device_info
 
-        if channel["settings"]["name"]:
-            self._attr_has_entity_name = True
-            self._attr_name = channel["settings"]["name"]
-        elif channel["settings"]["psk"] == "AQ==":
-            self._attr_has_entity_name = True
-            self._attr_name = "Primary Default"
-        elif channel["role"] == "PRIMARY":
-            self._attr_has_entity_name = True
-            self._attr_name = "Primary"
-        elif channel["role"] == "SECONDARY":
-            self._attr_has_entity_name = True
-            self._attr_name = "Secondary"
-
-        if self._attr_name:
-            self._attr_name = f"Channel {self._attr_name}"
-
+        self._attr_name = f"Channel {_channel_name(channel)}"
         self._attr_extra_state_attributes = {}
         self.add_gateway(gateway_node_id, channel["index"])
 
     async def async_send_message(self, message: str, title: str | None = None) -> None:  # noqa: ARG002
         if not self.gateways:
-            msg = "No gateway available"
-            raise ServiceValidationError(msg)
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_available")
 
-        for gateway_node_id, gateway_node_channel_index in self.gateways.items():
+        for gateway_node_id in list(self.gateways):
+            if (gateway_node_channel_index := self.gateways.get(gateway_node_id)) is None:
+                continue
             service_data = {
                 ATTR_SERVICE_SEND_TEXT_DATA_TEXT: message,
                 ATTR_SERVICE_DATA_FROM: gateway_node_id,
@@ -287,8 +347,7 @@ class MeshtasticChannelNotify(NotifyEntity):
             else:
                 return
 
-        msg = "Could not send to channel"
-        raise ServiceValidationError(msg)
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="channel_send_failed")
 
     @property
     def suggested_object_id(self) -> str | None:
@@ -299,6 +358,9 @@ class MeshtasticChannelNotify(NotifyEntity):
             self._attr_extra_state_attributes["gateways"] = {}
 
         self._attr_extra_state_attributes["gateways"][gateway_node_id] = channel_index
+
+    def remove_gateway(self, gateway_node_id: int) -> None:
+        self._attr_extra_state_attributes.get("gateways", {}).pop(gateway_node_id, None)
 
     @property
     def gateways(self) -> Mapping[int, int]:

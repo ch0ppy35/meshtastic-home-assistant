@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2024-2025 Pascal Brogle @broglep
+# SPDX-FileCopyrightText: 2025 Ovidiu D. Nițan @ov1d1u
 #
 # SPDX-License-Identifier: MIT
 
@@ -7,15 +8,17 @@ import contextlib
 import logging
 import random
 from abc import abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
+from typing import Any, Self
 
 import google
 from google.protobuf.message import Message
 
 from ..packet import Packet  # noqa: TID252
 from ..protobuf import mesh_pb2, portnums_pb2  # noqa: TID252
+from ..redact import without_secrets  # noqa: TID252
 from .errors import (
     ClientApiConnectFailedError,
     ClientApiConnectionError,
@@ -29,6 +32,28 @@ from .listener import ClientApiConnectionPacketStreamListener
 LOGGER = logging.getLogger(__package__)
 
 
+class _LazyProtobufLog:
+    """
+    Defer protobuf formatting until a log record is actually emitted.
+
+    repr() of a protobuf is expensive and these are logged per packet. Passed
+    as a logging argument it would otherwise be evaluated on every call, even
+    with debug logging disabled, which is enough to stall the event loop while
+    a node database is streaming.
+    """
+
+    __slots__ = ("_message",)
+
+    def __init__(self, message: Message) -> None:
+        self._message = message
+
+    def __str__(self) -> str:
+        # users attach debug logs to bug reports, and the config exchange carries keys and passwords
+        return repr(without_secrets(self._message)).replace("\n", "")
+
+    __repr__ = __str__
+
+
 class ClientApiConnection:
     _CONFIG_ID_MINIMAL = 69420
 
@@ -36,6 +61,8 @@ class ClientApiConnection:
         self._packet_stream_listeners: list[ClientApiConnectionPacketStreamListener] = []
         self._on_demand_streaming_task: asyncio.Task | None = None
         self._pending_config_requests: dict[int, asyncio.Event] = {}
+        # told of every write to the radio, Home Assistant's own and other clients'
+        self.on_write: Callable[[mesh_pb2.ToRadio], None] | None = None
         self._processing_packets_consumer_count = 0
         self._processing_packets_consumer_lock = asyncio.Lock()
         self._on_demand_streaming_processing_lock = asyncio.Lock()
@@ -97,7 +124,7 @@ class ClientApiConnection:
     def is_connected(self) -> bool:
         pass
 
-    async def __aenter__(self) -> "ClientApiConnection":
+    async def __aenter__(self) -> Self:
         if not self.is_connected:
             await self.connect()
         return self
@@ -173,7 +200,7 @@ class ClientApiConnection:
         async def notify(listener: ClientApiConnectionPacketStreamListener, new_packet: mesh_pb2.FromRadio) -> None:
             try:
                 await listener.notify(new_packet)
-            except:  # noqa: E722
+            except Exception:
                 self._logger.warning("Listener notify failed: %s", listener, exc_info=True)
 
         if sequential:
@@ -207,7 +234,11 @@ class ClientApiConnection:
             msg = "Heartbeat failed"
             raise ClientApiConnectionInterruptedError(msg)
 
-    async def request_config(self, minimal: bool = False) -> bool:  # noqa: FBT001, FBT002
+    async def request_config(
+        self,
+        minimal: bool = False,  # noqa: FBT001, FBT002
+        on_packet: Callable[[mesh_pb2.FromRadio], Awaitable[None]] | None = None,
+    ) -> bool:
         start_config_packet = mesh_pb2.ToRadio()
 
         if minimal:
@@ -219,13 +250,18 @@ class ClientApiConnection:
                 start_config_packet.want_config_id += 1
 
         async for packet in self.listen(on_start=self.send_packet(start_config_packet)):
+            if on_packet is not None:
+                try:
+                    await on_packet(packet)
+                except Exception:
+                    self._logger.warning("Request config packet callback failed", exc_info=True)
             try:
                 if (
                     packet.HasField("config_complete_id")
                     and packet.config_complete_id == start_config_packet.want_config_id
                 ):
                     return True
-            except:  # noqa: E722
+            except Exception:
                 self._logger.warning("Failed to check request config", exc_info=True)
         return False
 
@@ -245,15 +281,19 @@ class ClientApiConnection:
         to_node: int,
         message: google.protobuf.message.Message | bytes,
         port_num: portnums_pb2.PortNum.ValueType = portnums_pb2.PortNum.PRIVATE_APP,
-        priority: mesh_pb2.MeshPacket.Priority = mesh_pb2.MeshPacket.Priority.DEFAULT,
+        priority: mesh_pb2.MeshPacket.Priority.ValueType = mesh_pb2.MeshPacket.Priority.DEFAULT,
         channel_index: int | None = None,
         *,
         from_node: int | None = None,
         ack: bool = False,
+        reply_id: int | None = None,
+        emoji: bool = False,
         want_response: bool = False,
+        packet_id: int | None = None,
+        out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
-    ) -> None | Packet:
+    ) -> Packet | None:
         mesh_packet = mesh_pb2.MeshPacket()
         if channel_index is not None:
             mesh_packet.channel = channel_index
@@ -262,7 +302,11 @@ class ClientApiConnection:
         )
         mesh_packet.decoded.portnum = port_num
         mesh_packet.decoded.want_response = want_response
-        mesh_packet.id = self._generate_packet_id()
+        if reply_id is not None:
+            mesh_packet.decoded.reply_id = reply_id
+        if emoji:
+            mesh_packet.decoded.emoji = 1
+        mesh_packet.id = packet_id or self.generate_packet_id()
         if from_node is not None:
             mesh_packet.__setattr__("from", from_node)
         mesh_packet.to = to_node
@@ -274,10 +318,19 @@ class ClientApiConnection:
 
         if not ack and not want_response:
             await self.send_packet(to_radio)
+            if out_callback is not None:
+                try:
+                    await out_callback(Packet(to_radio))
+                except Exception:
+                    self._logger.debug("Out callback failed", exc_info=True)
             return None
 
         return await self._send_await_response(
-            to_radio, want_response=want_response, ack_callback=ack_callback, response_callback=response_callback
+            to_radio,
+            want_response=want_response,
+            out_callback=out_callback,
+            ack_callback=ack_callback,
+            response_callback=response_callback,
         )
 
     async def _send_await_response(
@@ -285,13 +338,23 @@ class ClientApiConnection:
         to_radio: mesh_pb2.ToRadio,
         *,
         want_response: bool = False,
+        out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
-    ) -> None | Packet:
+    ) -> Packet | None:
         ack_packet = None
         response_packet = None
-        async for from_radio in self.listen(on_start=self.send_packet(to_radio)):
-            packet = Packet(from_radio)
+
+        async def on_start() -> None:
+            await self.send_packet(to_radio)
+            if out_callback is not None:
+                try:
+                    await out_callback(Packet(to_radio))
+                except Exception:
+                    self._logger.debug("Out callback failed", exc_info=True)
+
+        async for from_radio in self.listen(on_start=on_start()):
+            packet: Packet[Any] = Packet(from_radio)
             if packet.data is None:
                 continue
 
@@ -304,7 +367,7 @@ class ClientApiConnection:
                 if ack_callback is not None:
                     try:
                         await ack_callback(ack_packet)
-                    except:  # noqa: E722
+                    except Exception:
                         self._logger.debug("Ack callback failed", exc_info=True)
             else:
                 self._logger.debug("Received response")
@@ -312,7 +375,7 @@ class ClientApiConnection:
                 if response_callback is not None:
                     try:
                         await response_callback(response_packet)
-                    except:  # noqa: E722
+                    except Exception:
                         self._logger.debug("Response callback failed", exc_info=True)
 
             if want_response and response_packet is None:
@@ -326,7 +389,7 @@ class ClientApiConnection:
 
         return None
 
-    def _generate_packet_id(self) -> int:
+    def generate_packet_id(self) -> int:
         if self._current_packet_id is None:
             self._current_packet_id = random.randint(0, 0xFFFFFFFF)  # noqa: S311
 
@@ -337,6 +400,26 @@ class ClientApiConnection:
         return self._current_packet_id
 
     async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
+        try:
+            return await self._send_queued(to_radio)
+        finally:
+            self._note_write(to_radio)
+
+    async def forward(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        """Send another client's ToRadio (the web client's or a proxy client's) to the radio as received."""
+        try:
+            return await self._send_packet(packet)
+        finally:
+            self._note_write(to_radio)
+
+    def _note_write(self, to_radio: mesh_pb2.ToRadio) -> None:
+        if self.on_write is not None:
+            try:
+                self.on_write(to_radio)
+            except Exception:
+                self._logger.warning("Watching a write to the radio failed", exc_info=True)
+
+    async def _send_queued(self, to_radio: mesh_pb2.ToRadio) -> bool:
         packet: bytes = to_radio.SerializeToString()
 
         if not to_radio.HasField("packet"):
@@ -354,13 +437,17 @@ class ClientApiConnection:
             self._logger.debug("Queue is full, waiting")
             queue_status_update_task = asyncio.create_task(self._queue_status_update.wait())
             sleep_task = asyncio.create_task(asyncio.sleep(1.0))
-            await asyncio.wait([queue_status_update_task, sleep_task], return_when=asyncio.FIRST_COMPLETED)
+            try:
+                await asyncio.wait([queue_status_update_task, sleep_task], return_when=asyncio.FIRST_COMPLETED)
+            finally:  # also when the send itself is cancelled
+                queue_status_update_task.cancel()
+                sleep_task.cancel()
 
         self._queue_status.free -= 1
         return await self._send_packet(packet)
 
     @asynccontextmanager
-    async def _ensure_processing_packets(self) -> None:
+    async def _ensure_processing_packets(self) -> AsyncIterator[None]:
         if not self.is_connected:
             raise ClientApiNotConnectedError
 
@@ -405,13 +492,13 @@ class ClientApiConnection:
                                     await asyncio.sleep(5)
                         except asyncio.CancelledError:
                             raise
-                        except:  # noqa: E722
+                        except Exception:
                             self._logger.warning("On demand processing failed with unexpected error", exc_info=True)
                             await asyncio.sleep(10)
 
                 except asyncio.CancelledError:
                     self._logger.debug("On demand processor cancelled", exc_info=True)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     self._logger.debug("On demand processor failed", exc_info=True)
                 finally:
                     self._on_demand_streaming_task = None
@@ -443,7 +530,11 @@ class ClientApiConnection:
             self._logger.debug("Reconnect in progress, waiting")
             complete_task = asyncio.create_task(self._reconnect_completed.wait())
             failed_task = asyncio.create_task(self._reconnect_failed.wait())
-            done, pending = await asyncio.wait([complete_task, failed_task], return_when=asyncio.FIRST_COMPLETED)
+            try:
+                done, _ = await asyncio.wait([complete_task, failed_task], return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                complete_task.cancel()
+                failed_task.cancel()
             if done == {failed_task}:
                 msg = "Already ongoing reconnect failed"
                 raise ClientApiConnectionError(msg)
@@ -465,7 +556,7 @@ class ClientApiConnection:
                     self._reconnect_failed.clear()
                 self._logger.debug("Reconnect completed")
 
-        except:
+        except BaseException:  # a cancelled reconnect must also release the callers waiting on it
             self._logger.debug("Failed to reconnect", exc_info=True)
             async with self._reconnect_status_lock:
                 self._reconnect_completed.clear()
@@ -480,5 +571,5 @@ class ClientApiConnection:
         await self.send_packet(m)
 
     @staticmethod
-    def _protobuf_log(message: Message) -> str:
-        return repr(message).replace("\n", "")
+    def _protobuf_log(message: Message) -> _LazyProtobufLog:
+        return _LazyProtobufLog(message)

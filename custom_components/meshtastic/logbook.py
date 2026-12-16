@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import homeassistant.helpers.device_registry as dr
 import homeassistant.helpers.entity_registry as er
@@ -24,12 +24,15 @@ from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
     EVENT_MESHTASTIC_API_TEXT_MESSAGE,
-    EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+    EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
 )
 from .const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_EVENT,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID,
     EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_DIRECTION,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME,
@@ -48,6 +51,8 @@ from .entity import (
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+
+    from homeassistant.components.logbook.models import LazyEventPartialState
 
     from .api import MeshtasticApiClient
     from .data import MeshtasticConfigEntry
@@ -74,18 +79,18 @@ def resolve_to_name(
 @callback
 def async_describe_events(
     hass: HomeAssistant,
-    async_describe_event: Callable[[str, str, Callable[[Event], dict[str, str]]], None],
+    async_describe_event: Callable[[str, str, Callable[[LazyEventPartialState], dict[str, Any]]], None],
 ) -> None:
     device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
 
     @callback
-    def async_describe_message_event(event: Event) -> dict[str, str]:
+    def async_describe_message_event(event: LazyEventPartialState) -> dict[str, Any]:
         entity_name = entity.name if (entity := entity_registry.entities.get(event.data[ATTR_ENTITY_ID])) else None
 
         if from_name := event.data.get(EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME):
             device_name = from_name
-        elif device := device_registry.devices.get(event.data[ATTR_DEVICE_ID]):
+        elif (device_id := event.data[ATTR_DEVICE_ID]) and (device := device_registry.async_get(device_id)):
             device_name = device.name
         else:
             device_name = "?"
@@ -115,7 +120,7 @@ def async_describe_events(
             LOGBOOK_ENTRY_ICON: icon,
         }
 
-    async_describe_event(DOMAIN, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG, async_describe_message_event)
+    async_describe_event(DOMAIN, cast("str", EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG), async_describe_message_event)
 
 
 async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> CALLBACK_TYPE:  # noqa: PLR0915
@@ -125,10 +130,10 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
     def _publish_message_log_event(  # noqa: PLR0913
         hass: HomeAssistant,
         entry: MeshtasticConfigEntry,
-        from_device_id: str,
+        from_device_id: str | None,
         from_node_id: str,
-        to_channel_entity_id: str,
-        to_dm_entity_id: str,
+        to_channel_entity_id: str | None,
+        to_dm_entity_id: str | None,
         message: str,
         *,
         direction: MeshtasticMessageDirection = MeshtasticMessageDirection.IN,
@@ -140,15 +145,15 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         else:
             from_name = f"!{from_node_id:08x}"
         message_log_event_data: MeshtasticDomainMessageLogEventData = {
-            CONF_ENTITY_ID: to_dm_entity_id or to_channel_entity_id,
-            CONF_DEVICE_ID: from_device_id,
-            EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME: from_name,
-            EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_PKI: bool(to_dm_entity_id),
-            EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_MESSAGE: message,
-            EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_DIRECTION: direction,
+            "entity_id": cast("str", to_dm_entity_id or to_channel_entity_id),  # caller guards non-empty
+            "device_id": from_device_id,
+            "from_name": from_name,
+            "pki": bool(to_dm_entity_id),
+            "message": message,
+            "direction": direction,
         }
         if to_name is not None:
-            message_log_event_data[EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_TO_NAME] = to_name
+            message_log_event_data["to_name"] = to_name
         # Passing the originating context through lets consumers correlate a message they
         # sent via a service call with the log entry it produced.
         hass.bus.async_fire(
@@ -157,8 +162,14 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
             context=context,
         )
 
-    async def _on_text_message(event: Event) -> None:
-        event_data = deepcopy(event.data)
+    async def _on_text_message(
+        event: Event,
+        *,
+        produce_domain_event: bool = True,
+        produce_log_event: bool = True,
+        direction: MeshtasticMessageDirection = MeshtasticMessageDirection.IN,
+    ) -> None:
+        event_data = cast("dict[str, Any]", deepcopy(event.data))
         config_entry_id = event_data.pop(ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID, None)
         if config_entry_id != entry.entry_id:
             return
@@ -168,7 +179,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
             return
 
         from_node_id = data["from"]
-        from_device = device_registry.async_get_device(identifiers={(DOMAIN, str(from_node_id))})
+        from_device = device_registry.async_get_device_by_identifier((DOMAIN, str(from_node_id)), entry.entry_id)
 
         gateway_node_id = data["gateway"]
         to = data["to"]
@@ -178,33 +189,47 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         )
         message = data["message"]
 
-        if from_device:
-            domain_event_data: MeshtasticDomainEventData = {
-                CONF_DEVICE_ID: from_device.id,
-                CONF_TYPE: MeshtasticDomainEventType.MESSAGE_SENT,
-                EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
-            }
-            if to_channel_entity_id:
-                domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
-            if to_dm_entity_id:
-                domain_event_data[CONF_ENTITY_ID] = to_dm_entity_id
-            hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
+        if produce_domain_event:
+            # the same message fields as meshtastic_api_text_message, so a device trigger can reply or react
+            message_id = event_data.get("message_id")
+            reply_id = data.get("reply_id")
+            is_reaction = bool(data.get("is_reaction", False))
 
-        if to_device:
-            domain_event_data: MeshtasticDomainEventData = {
-                CONF_DEVICE_ID: to_device.id,
-                CONF_TYPE: MeshtasticDomainEventType.MESSAGE_RECEIVED,
-                EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
-            }
+            if from_device:
+                domain_event_data: MeshtasticDomainEventData = {
+                    CONF_DEVICE_ID: from_device.id,
+                    CONF_TYPE: MeshtasticDomainEventType.MESSAGE_SENT,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                }
+                if message_id is not None:
+                    domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
+                if to_channel_entity_id:
+                    domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
+                if to_dm_entity_id:
+                    domain_event_data[CONF_ENTITY_ID] = to_dm_entity_id
+                hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
 
-            if to_channel_entity_id:
-                domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
-            if to_dm_entity_id:
-                domain_event_data[CONF_ENTITY_ID] = to_dm_entity_id
+            if to_device:
+                domain_event_data = {
+                    CONF_DEVICE_ID: to_device.id,
+                    CONF_TYPE: MeshtasticDomainEventType.MESSAGE_RECEIVED,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                }
+                if message_id is not None:
+                    domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
 
-            hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
+                if to_channel_entity_id:
+                    domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
+                if to_dm_entity_id:
+                    domain_event_data[CONF_ENTITY_ID] = to_dm_entity_id
 
-        if to_dm_entity_id or to_channel_entity_id:
+                hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
+
+        if produce_log_event and (to_dm_entity_id or to_channel_entity_id):
             _publish_message_log_event(
                 hass,
                 entry,
@@ -213,57 +238,27 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                 to_channel_entity_id,
                 to_dm_entity_id,
                 message,
-                direction=MeshtasticMessageDirection.IN,
+                direction=direction,
+                to_name=(
+                    resolve_to_name(
+                        entity_registry,
+                        entry.runtime_data.client,
+                        to,
+                        cast("str", to_dm_entity_id or to_channel_entity_id),
+                    )
+                    if direction == MeshtasticMessageDirection.OUT
+                    else None
+                ),
+                context=event.context if direction == MeshtasticMessageDirection.OUT else None,
             )
-
-    async def _on_text_message_sent(event: Event) -> None:
-        event_data = deepcopy(event.data)
-        config_entry_id = event_data.pop(ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID, None)
-        if config_entry_id != entry.entry_id:
-            return
-
-        data = event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, None)
-        if data is None:
-            return
-
-        # The sender is our own gateway, so the same helpers that resolve an incoming
-        # message's target entity resolve the outgoing one.
-        gateway_node_id = data["gateway"]
-        from_device = device_registry.async_get_device(identifiers={(DOMAIN, str(gateway_node_id))})
-        to = data["to"]
-        to_device, to_dm_entity_id = extract_device_and_entity_from_node(config_entry_id, gateway_node_id, to)
-        _, to_channel_entity_id = extract_device_and_entity_from_channel(
-            config_entry_id, gateway_node_id, to, to_device
-        )
-
-        if not (to_dm_entity_id or to_channel_entity_id):
-            return
-
-        _publish_message_log_event(
-            hass,
-            entry,
-            from_device.id if from_device is not None else None,
-            gateway_node_id,
-            to_channel_entity_id,
-            to_dm_entity_id,
-            data["message"],
-            direction=MeshtasticMessageDirection.OUT,
-            to_name=resolve_to_name(
-                entity_registry,
-                entry.runtime_data.client,
-                to,
-                to_dm_entity_id or to_channel_entity_id,
-            ),
-            context=event.context,
-        )
 
     def extract_device_and_entity_from_channel(
         config_entry_id: str, gateway_node_id: int, to: Mapping[str, Any], to_device: dr.DeviceEntry | None
-    ) -> tuple[None, dr.DeviceEntry | None]:
+    ) -> tuple[dr.DeviceEntry | None, str | None]:
         if (to_channel_id := to.get("channel", None)) is not None:
             channel_unique_id = GatewayChannelEntity.build_unique_id(config_entry_id, gateway_node_id, to_channel_id)
             to_channel_entity_id = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, channel_unique_id)
-            to_device = device_registry.async_get_device(identifiers={(DOMAIN, str(gateway_node_id))})
+            to_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), config_entry_id)
         else:
             to_channel_entity_id = None
         return to_device, to_channel_entity_id
@@ -272,7 +267,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         config_entry_id: str, gateway_node_id: int, to: Mapping[str, Any]
     ) -> tuple[dr.DeviceEntry | None, str | None]:
         if (to_node_id := to.get("node", None)) is not None:
-            to_device = device_registry.async_get_device(identifiers={(DOMAIN, str(to_node_id))})
+            to_device = device_registry.async_get_device_by_identifier((DOMAIN, str(to_node_id)), config_entry_id)
             dm_unique_id = GatewayDirectMessageEntity.build_unique_id(config_entry_id, gateway_node_id)
             to_dm_entity_id = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, dm_unique_id)
         else:
@@ -280,12 +275,17 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
             to_dm_entity_id = None
         return to_device, to_dm_entity_id
 
-    cancel_received = hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, _on_text_message)
-    cancel_sent = hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT, _on_text_message_sent)
+    async def _on_text_message_in(event: Event) -> None:
+        await _on_text_message(event)
 
-    @callback
-    def cancel() -> None:
-        cancel_received()
-        cancel_sent()
+    async def _on_text_message_out(event: Event) -> None:
+        await _on_text_message(event, produce_domain_event=False, direction=MeshtasticMessageDirection.OUT)
 
-    return cancel
+    listen_in = hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, _on_text_message_in)
+    listen_out = hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT, _on_text_message_out)
+
+    def cancel_listen() -> None:
+        listen_in()
+        listen_out()
+
+    return cancel_listen
