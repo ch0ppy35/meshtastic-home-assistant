@@ -1,7 +1,12 @@
+# SPDX-FileCopyrightText: 2026 @ch0ppy35
+#
+# SPDX-License-Identifier: MIT
+
 """Tests for turning mesh text messages into message log events and logbook entries."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
@@ -15,7 +20,7 @@ from homeassistant.const import CONF_DEVICE_ID, CONF_ENTITY_ID
 from homeassistant.core import Context, Event
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.interface import MeshNode
 from custom_components.meshtastic.api import (
@@ -23,8 +28,10 @@ from custom_components.meshtastic.api import (
     ATTR_EVENT_MESHTASTIC_API_DATA,
     ATTR_EVENT_MESHTASTIC_API_NODE,
     EVENT_MESHTASTIC_API_TEXT_MESSAGE,
+    EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
     EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
 )
+from custom_components.meshtastic.chat import MeshtasticChat
 from custom_components.meshtastic.const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
@@ -146,7 +153,7 @@ def describe_message_event(hass: HomeAssistant) -> Callable[[Event], dict[str, s
 
 async def test_sent_broadcast_is_logged_against_the_channel(hass: HomeAssistant, message_log: list[Event]) -> None:
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data({"node": None, "channel": PRIMARY_CHANNEL_INDEX}, "on my way", from_node=GATEWAY_NODE_ID),
     )
     await hass.async_block_till_done()
@@ -154,7 +161,7 @@ async def test_sent_broadcast_is_logged_against_the_channel(hass: HomeAssistant,
     assert len(message_log) == 1
     assert message_log[0].data == {
         CONF_ENTITY_ID: CHANNEL_ENTITY_ID,
-        CONF_DEVICE_ID: dr.async_get(hass).async_get_device(identifiers={(DOMAIN, str(GATEWAY_NODE_ID))}).id,
+        CONF_DEVICE_ID: dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(GATEWAY_NODE_ID)), ENTRY_ID).id,
         EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME: GATEWAY_NAME,
         EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_PKI: False,
         EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_MESSAGE: "on my way",
@@ -167,7 +174,7 @@ async def test_sent_direct_message_is_logged_against_the_dm_entity(
     hass: HomeAssistant, message_log: list[Event]
 ) -> None:
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data({"node": PEER_NODE_ID, "channel": None}, "psst", from_node=GATEWAY_NODE_ID),
     )
     await hass.async_block_till_done()
@@ -184,7 +191,7 @@ async def test_sent_message_to_unknown_node_falls_back_to_the_node_id(
     hass: HomeAssistant, message_log: list[Event]
 ) -> None:
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data({"node": 999, "channel": None}, "anyone there?", from_node=GATEWAY_NODE_ID),
     )
     await hass.async_block_till_done()
@@ -197,7 +204,7 @@ async def test_sent_message_carries_the_originating_context(hass: HomeAssistant,
     context = Context()
 
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data({"node": None, "channel": PRIMARY_CHANNEL_INDEX}, "hello", from_node=GATEWAY_NODE_ID),
         context=context,
     )
@@ -208,7 +215,7 @@ async def test_sent_message_carries_the_originating_context(hass: HomeAssistant,
 
 async def test_sent_message_from_another_config_entry_is_ignored(hass: HomeAssistant, message_log: list[Event]) -> None:
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data(
             {"node": None, "channel": PRIMARY_CHANNEL_INDEX},
             "not mine",
@@ -225,7 +232,7 @@ async def test_sent_message_on_an_unregistered_channel_is_ignored(
     hass: HomeAssistant, message_log: list[Event]
 ) -> None:
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
         api_event_data({"node": None, "channel": UNREGISTERED_CHANNEL_INDEX}, "nowhere", from_node=GATEWAY_NODE_ID),
     )
     await hass.async_block_till_done()
@@ -265,20 +272,20 @@ async def test_received_message_is_marked_inbound(hass: HomeAssistant, message_l
             "mdi:message-lock",
         ),
         (
-            EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+            EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
             {"node": None, "channel": PRIMARY_CHANNEL_INDEX},
             "«dinner?» to Channel Primary",
             "mdi:message-arrow-right",
         ),
         (
-            EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+            EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT,
             {"node": PEER_NODE_ID, "channel": None},
             f"«dinner?» to {PEER_NAME}",
             "mdi:message-lock",
         ),
     ],
 )
-async def test_logbook_entry_encodes_direction_in_the_verb(
+async def test_logbook_entry_encodes_direction_in_the_verb(  # noqa: PLR0913
     hass: HomeAssistant,
     message_log: list[Event],
     describe_message_event: Callable[[Event], dict[str, str]],
@@ -288,7 +295,7 @@ async def test_logbook_entry_encodes_direction_in_the_verb(
     expected_icon: str,
 ) -> None:
     """A logbook row carries no event type, so the verb has to reveal the direction."""
-    from_node = GATEWAY_NODE_ID if event_type == EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT else PEER_NODE_ID
+    from_node = GATEWAY_NODE_ID if event_type == EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT else PEER_NODE_ID
     hass.bus.async_fire(event_type, api_event_data(to, "dinner?", from_node=from_node))
     await hass.async_block_till_done()
 
@@ -305,7 +312,7 @@ async def test_message_logger_stops_listening_when_cancelled(hass: HomeAssistant
     events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG)
     cancel()
 
-    for event_type in (EVENT_MESHTASTIC_API_TEXT_MESSAGE, EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT):
+    for event_type in (EVENT_MESHTASTIC_API_TEXT_MESSAGE, EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT):
         hass.bus.async_fire(
             event_type,
             api_event_data({"node": None, "channel": PRIMARY_CHANNEL_INDEX}, "gone", from_node=GATEWAY_NODE_ID),
@@ -313,3 +320,49 @@ async def test_message_logger_stops_listening_when_cancelled(hass: HomeAssistant
     await hass.async_block_till_done()
 
     assert events == []
+
+
+async def test_the_fork_sent_event_alone_does_not_log(hass: HomeAssistant, message_log: list[Event]) -> None:
+    """The client fires both sent events; only upstream's drives the logbook, so nothing is logged twice."""
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE_SENT,
+        api_event_data({"node": None, "channel": PRIMARY_CHANNEL_INDEX}, "once", from_node=GATEWAY_NODE_ID),
+    )
+    await hass.async_block_till_done()
+
+    assert message_log == []
+
+
+@pytest.mark.parametrize(
+    ("destination", "channel_index", "entity_id", "expected_message", "expected_icon"),
+    [
+        (0xFFFFFFFF, PRIMARY_CHANNEL_INDEX, CHANNEL_ENTITY_ID, "«hi» to Channel Primary", "mdi:message-arrow-right"),
+        (PEER_NODE_ID, None, DM_ENTITY_ID, f"«hi» to {PEER_NAME}", "mdi:message-lock"),
+    ],
+)
+async def test_chat_sent_message_is_logged_as_outbound(  # noqa: PLR0913
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    describe_message_event: Callable[[Event], dict[str, str]],
+    destination: int,
+    channel_index: int | None,
+    entity_id: str,
+    expected_message: str,
+    expected_icon: str,
+) -> None:
+    """Messages sent from the Mesh Chat panel read the same way in the logbook as service-sent ones."""
+    entry.runtime_data = SimpleNamespace(client=Mock(get_node_info=NODES.get), gateway_node={"num": GATEWAY_NODE_ID})
+    chat = MeshtasticChat(hass, entry)
+    events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG)
+
+    chat._log_sent_message(
+        {"text": "hi", "from_name": "Home Gateway", "from_user_id": "!0000006f"}, destination, channel_index
+    )
+    await hass.async_block_till_done()
+
+    assert len(events) == 1
+    assert events[0].data[CONF_ENTITY_ID] == entity_id
+    assert events[0].data[EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_DIRECTION] == MeshtasticMessageDirection.OUT
+    described = describe_message_event(LogbookRow(events[0]))
+    assert described[LOGBOOK_ENTRY_MESSAGE] == expected_message
+    assert described[LOGBOOK_ENTRY_ICON] == expected_icon

@@ -1,19 +1,24 @@
+# SPDX-FileCopyrightText: 2026 @ch0ppy35
+#
+# SPDX-License-Identifier: MIT
+
 """
 End-to-end tests for the outbound message path. No radio, no live Home Assistant.
 
 These drive the chain the way a user does — `hass.services.async_call` — and assert on what
-a dashboard would read back. Everything in between is production code: the service schemas,
-the gateway service handlers, `MeshtasticApiClient.send_text`, the message logger, and the
-entity/device registry lookups that pick the target entity.
+a dashboard would read back. Everything in between is production code: the config entry
+setup, the service schemas, the gateway service handlers, `MeshtasticApiClient.send_text`,
+the message logger, and the entity/device registry lookups that pick the target entity.
 
-`FakeRadio` is the only seam. It sits exactly where the mesh would, which is what lets the
-whole chain be proven without a node to talk to.
+`FakeRadio` is the only seam on the send path. It sits exactly where the mesh would, which
+is what lets the whole chain be proven without a node to talk to.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from homeassistant.components.logbook.helpers import async_determine_event_types, async_filter_entities
@@ -22,12 +27,12 @@ from homeassistant.components.recorder import get_instance
 from homeassistant.const import CONF_DEVICE_ID, CONF_ENTITY_ID
 from homeassistant.core import Context
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events, mock_component
-from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
+from pytest_homeassistant.common import async_capture_events, mock_component
+from pytest_homeassistant.components.recorder.common import async_wait_recording_done
 
-from custom_components.meshtastic import _add_entities_for_entry, services
 from custom_components.meshtastic.aiomeshtastic.interface import MeshNode
 from custom_components.meshtastic.api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
@@ -44,9 +49,6 @@ from custom_components.meshtastic.const import (
     ATTR_SERVICE_DATA_TO,
     ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE,
     ATTR_SERVICE_SEND_TEXT_DATA_TEXT,
-    CONF_CONNECTION_TCP_HOST,
-    CONF_CONNECTION_TCP_PORT,
-    CONF_CONNECTION_TYPE,
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_DIRECTION,
@@ -57,33 +59,32 @@ from custom_components.meshtastic.const import (
     SERVICE_BROADCAST_CHANNEL_MESSAGE,
     SERVICE_SEND_DIRECT_MESSAGE,
     SERVICE_SEND_TEXT,
-    ConnectionType,
     MeshtasticMessageDirection,
 )
-from custom_components.meshtastic.data import MeshtasticData
-from custom_components.meshtastic.entity import GatewayChannelEntity, GatewayDirectMessageEntity, GatewayEntity
-from custom_components.meshtastic.logbook import async_setup_message_logger
+from custom_components.meshtastic.entity import GatewayChannelEntity, GatewayDirectMessageEntity
+
+from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient, make_entry, make_nodes
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
     from datetime import datetime
 
     from homeassistant.core import Event, HomeAssistant
+    from pytest_homeassistant.common import MockConfigEntry
 
-ENTRY_ID = "entry1"
-GATEWAY_NODE_ID = 111
-PEER_NODE_ID = 222
+GATEWAY_NODE_ID = GATEWAY_NUM
+PEER_NODE_ID = PEER_NUM
 PRIMARY_CHANNEL_INDEX = 0
 SECONDARY_CHANNEL_INDEX = 1
 
-GATEWAY_USER_ID = "!0000006f"
-PEER_USER_ID = "!000000de"
-GATEWAY_NAME = f"Home Gateway ({GATEWAY_USER_ID})"
-PEER_NAME = f"Kitchen Node ({PEER_USER_ID})"
+GATEWAY_USER_ID = f"!{GATEWAY_NUM:08x}"
+PEER_USER_ID = f"!{PEER_NUM:08x}"
+GATEWAY_NAME = f"Gateway ({GATEWAY_USER_ID})"
+PEER_NAME = f"Peer ({PEER_USER_ID})"
 
 NODES = {
-    GATEWAY_NODE_ID: MeshNode(id=GATEWAY_NODE_ID, user_id=GATEWAY_USER_ID, short_name="HGW", long_name="Home Gateway"),
-    PEER_NODE_ID: MeshNode(id=PEER_NODE_ID, user_id=PEER_USER_ID, short_name="KIT", long_name="Kitchen Node"),
+    GATEWAY_NODE_ID: MeshNode(id=GATEWAY_NODE_ID, user_id=GATEWAY_USER_ID, short_name="Gate", long_name="Gateway"),
+    PEER_NODE_ID: MeshNode(id=PEER_NODE_ID, user_id=PEER_USER_ID, short_name="Peer", long_name="Peer"),
 }
 
 CHANNEL_SETTINGS = {"psk": "", "uplinkEnabled": False, "downlinkEnabled": False}
@@ -94,12 +95,13 @@ class FakeRadio:
     The mesh, minus the mesh.
 
     Implements only the slice of `MeshInterface` the outbound path touches, so that every
-    layer above it — `MeshtasticApiClient` included — is the real implementation.
+    layer above it — `MeshtasticApiClient.send_text` included — is the real implementation.
     """
 
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.fail_with: BaseException | None = None
+        self.ack_times_out = False
 
     async def send_text_message(
         self,
@@ -108,21 +110,46 @@ class FakeRadio:
         *,
         want_ack: bool = False,
         channel_index: int | None = None,
+        on_message_sent: Callable[[Any], Awaitable[None]] | None = None,
+        **kwargs: Any,  # noqa: ARG002
     ) -> None:
         if self.fail_with is not None:
             raise self.fail_with
         self.sent.append(
             {"text": text, "destination": destination, "want_ack": want_ack, "channel_index": channel_index}
         )
+        if on_message_sent is not None:
+            await on_message_sent(Mock(mesh_packet=Mock(id=len(self.sent))))
+        if self.ack_times_out:
+            raise TimeoutError
 
-    def connected_node(self) -> dict[str, Any]:
-        return {"num": GATEWAY_NODE_ID, "user": {"id": GATEWAY_USER_ID, "longName": "Home Gateway"}}
 
-    async def connected_node_ready(self) -> bool:
-        return True
+class RadioBackedClient(FakeClient):
+    """
+    The conftest fake for everything setup needs, the real client for sending.
 
-    def find_node(self, node_id: int) -> MeshNode | None:
+    Setup talks to the client about nodes, channels and config; that stays fake. The send path
+    is borrowed from `MeshtasticApiClient` unchanged and talks to `FakeRadio`.
+    """
+
+    send_text = MeshtasticApiClient.send_text
+    _publish_event_text_message_out = MeshtasticApiClient._publish_event_text_message_out
+    _build_event_data = MeshtasticApiClient._build_event_data
+
+    def __init__(self, hass: HomeAssistant, radio: FakeRadio) -> None:
+        super().__init__(make_nodes(), GATEWAY_NUM)
+        self._hass = hass
+        self._interface = radio
+        self._config_entry_id: str | None = None
+
+    def get_node_info(self, node_id: int) -> MeshNode | None:  # type: ignore[override]
         return NODES.get(node_id)
+
+    async def async_get_channels(self) -> list[dict[str, Any]]:
+        return [
+            {"index": PRIMARY_CHANNEL_INDEX, "role": "PRIMARY", "settings": {"name": "", **CHANNEL_SETTINGS}},
+            {"index": SECONDARY_CHANNEL_INDEX, "role": "SECONDARY", "settings": {"name": "Backup", **CHANNEL_SETTINGS}},
+        ]
 
 
 @dataclass
@@ -138,6 +165,17 @@ class Gateway:
     dm_entity_id: str
 
 
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(recorder_db_url: str, enable_custom_integrations: None) -> None:  # noqa: ARG001
+    """
+    Override conftest's fixture to request `recorder_db_url` first, purely to pin fixture ordering.
+
+    Enabling custom integrations builds `hass`, and the recorder refuses to choose a database
+    once that has happened, so the logbook tests below could not pull in the recorder otherwise.
+    """
+    return
+
+
 @pytest.fixture
 def radio() -> FakeRadio:
     return FakeRadio()
@@ -145,76 +183,48 @@ def radio() -> FakeRadio:
 
 @pytest.fixture
 async def gateway(hass: HomeAssistant, radio: FakeRadio) -> AsyncGenerator[Gateway]:
-    """
-    Bring up everything the outbound path needs, short of a radio and the sensor platforms.
-
-    `async_setup` on its own registers the entity component and the services without opening
-    a connection, so no `async_setup_entry` — and therefore no node — is involved. The config
-    entry is added afterwards for the same reason: `async_setup_component` would otherwise try
-    to set it up for real.
-    """
-    assert await async_setup_component(hass, DOMAIN, {})
-
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        entry_id=ENTRY_ID,
-        unique_id=str(GATEWAY_NODE_ID),
-        data={
-            CONF_CONNECTION_TYPE: ConnectionType.TCP.value,
-            CONF_CONNECTION_TCP_HOST: "192.0.2.1",
-            CONF_CONNECTION_TCP_PORT: 4403,
-        },
-    )
+    """Set the config entry up for real, with only the radio faked."""
+    client = RadioBackedClient(hass, radio)
+    entry = make_entry()
     entry.add_to_hass(hass)
+    client._config_entry_id = entry.entry_id
 
-    # The real client, built from real config. Swapping the interface out is what keeps this
-    # off the network: the TCP connection object it was constructed with is never started.
-    client = MeshtasticApiClient(entry.data, hass=hass, config_entry_id=entry.entry_id)
-    client._interface = radio  # noqa: SLF001
-    entry.runtime_data = MeshtasticData(
-        client=client, coordinator=None, integration=None, gateway_node=radio.connected_node()
-    )
+    with (
+        patch("custom_components.meshtastic.MeshtasticApiClient", return_value=client),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
 
-    device_registry = dr.async_get(hass)
-    gateway_device = device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, str(GATEWAY_NODE_ID))},
-        name="Home Gateway",
-    )
-    peer_device = device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, str(PEER_NODE_ID))},
-        name="Kitchen Node",
-        via_device=(DOMAIN, str(GATEWAY_NODE_ID)),
-    )
+        device_registry = dr.async_get(hass)
+        entity_registry = er.async_get(hass)
 
-    gateway_entity = GatewayEntity(ENTRY_ID, GATEWAY_NODE_ID, "Home Gateway", "HGW", {}, {})
-    primary = GatewayChannelEntity(
-        ENTRY_ID, GATEWAY_NODE_ID, gateway_entity, PRIMARY_CHANNEL_INDEX, "", CHANNEL_SETTINGS, primary=True
-    )
-    secondary = GatewayChannelEntity(
-        ENTRY_ID, GATEWAY_NODE_ID, gateway_entity, SECONDARY_CHANNEL_INDEX, "Backup", CHANNEL_SETTINGS
-    )
-    direct_messages = GatewayDirectMessageEntity(ENTRY_ID, GATEWAY_NODE_ID, gateway_entity)
-    # The same helper production uses, so the entity ids and registry links under test are
-    # the ones a running instance would have.
-    await _add_entities_for_entry(hass, [gateway_entity, primary, secondary, direct_messages], entry)
+        def device_id(node: int) -> str:
+            device = device_registry.async_get_device_by_identifier((DOMAIN, str(node)), entry.entry_id)
+            assert device is not None
+            return device.id
 
-    await services.async_register_gateway(hass, entry)
-    cancel = await async_setup_message_logger(hass, entry)
+        def entity_id(unique_id: str) -> str:
+            found = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, unique_id)
+            assert found is not None
+            return found
 
-    yield Gateway(
-        entry=entry,
-        radio=radio,
-        gateway_device_id=gateway_device.id,
-        peer_device_id=peer_device.id,
-        primary_channel_entity_id=primary.entity_id,
-        secondary_channel_entity_id=secondary.entity_id,
-        dm_entity_id=direct_messages.entity_id,
-    )
+        yield Gateway(
+            entry=entry,
+            radio=radio,
+            gateway_device_id=device_id(GATEWAY_NODE_ID),
+            peer_device_id=device_id(PEER_NODE_ID),
+            primary_channel_entity_id=entity_id(
+                GatewayChannelEntity.build_unique_id(entry.entry_id, GATEWAY_NODE_ID, PRIMARY_CHANNEL_INDEX)
+            ),
+            secondary_channel_entity_id=entity_id(
+                GatewayChannelEntity.build_unique_id(entry.entry_id, GATEWAY_NODE_ID, SECONDARY_CHANNEL_INDEX)
+            ),
+            dm_entity_id=entity_id(GatewayDirectMessageEntity.build_unique_id(entry.entry_id, GATEWAY_NODE_ID)),
+        )
 
-    cancel()
-    await services.async_unregister_gateway(hass, entry)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
 
 
 @pytest.fixture
@@ -395,7 +405,7 @@ async def test_a_message_whose_acknowledgement_times_out_is_still_logged(
     The packet was handed to the radio and went out; only the confirmation is missing. Dropping
     it from the log would lose a message that other nodes did in fact receive.
     """
-    gateway.radio.fail_with = TimeoutError
+    gateway.radio.ack_times_out = True
 
     await hass.services.async_call(
         DOMAIN,
@@ -434,7 +444,7 @@ async def query_logbook(hass: HomeAssistant, entity_id: str, start: datetime) ->
 
 @pytest.fixture
 async def recorded_gateway(
-    recorder_mock: Any,
+    recorder_mock: Any,  # noqa: ARG001
     hass: HomeAssistant,
     gateway: Gateway,
 ) -> Gateway:
@@ -527,7 +537,7 @@ async def test_sent_and_received_messages_interleave_in_one_conversation(
     hass.bus.async_fire(
         EVENT_MESHTASTIC_API_TEXT_MESSAGE,
         {
-            ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: ENTRY_ID,
+            ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: recorded_gateway.entry.entry_id,
             ATTR_EVENT_MESHTASTIC_API_NODE: PEER_NODE_ID,
             ATTR_EVENT_MESHTASTIC_API_DATA: {
                 "from": PEER_NODE_ID,

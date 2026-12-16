@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import socket
 from copy import deepcopy
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
+import probatio as vol
 from homeassistant import config_entries, data_entry_flow
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, IntegrationError
@@ -17,6 +17,7 @@ from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
+    SelectSelectorMode,
 )
 
 from . import CONF_OPTION_WEB_CLIENT, CURRENT_CONFIG_VERSION_MINOR
@@ -31,6 +32,22 @@ from .const import (
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
     CONF_OPTION_ADD_ANOTHER_NODE,
+    CONF_OPTION_CHAT,
+    CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
+    CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ADMIN,
+    CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ALL,
+    CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_DEFAULT,
+    CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_OFF,
+    CONF_OPTION_CHAT_ENABLE,
+    CONF_OPTION_CHAT_ENABLE_DEFAULT,
+    CONF_OPTION_CHAT_HISTORY_SIZE,
+    CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT,
+    CONF_OPTION_CHAT_HISTORY_SIZE_MAX,
+    CONF_OPTION_CHAT_HISTORY_SIZE_MIN,
+    CONF_OPTION_CHAT_PREFIX_SENDER,
+    CONF_OPTION_CHAT_PREFIX_SENDER_DEFAULT,
+    CONF_OPTION_CHAT_REQUIRE_ADMIN,
+    CONF_OPTION_CHAT_REQUIRE_ADMIN_DEFAULT,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NODE,
     CONF_OPTION_NOTIFY_PLATFORM,
@@ -51,24 +68,32 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
+from .renumber import is_same_gateway, node_public_key
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from typing import Any
 
     from habluetooth import BluetoothServiceInfo
-    from homeassistant.components import zeroconf
     from homeassistant.components.usb import UsbServiceInfo
-    from homeassistant.components.zeroconf import ZeroconfServiceInfo
     from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
     from homeassistant.core import HomeAssistant
-    from homeassistant.data_entry_flow import FlowResult
+    from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = LOGGER.getChild(__name__)
 
+_PORT_PROBE_TIMEOUT_SECONDS = 2
 
-def _step_user_data_connection_tcp_schema_factory(host: str = "", port: int | None = None) -> vol.Schema:
+CONNECTION_DATA_KEYS = (
+    CONF_CONNECTION_TCP_HOST,
+    CONF_CONNECTION_TCP_PORT,
+    CONF_CONNECTION_SERIAL_PORT,
+    CONF_CONNECTION_BLUETOOTH_ADDRESS,
+)
+
+
+def _step_user_data_connection_tcp_schema_factory(host: str | None = "", port: int | None = None) -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_TCP_HOST, default=host): cv.string,
@@ -77,7 +102,7 @@ def _step_user_data_connection_tcp_schema_factory(host: str = "", port: int | No
     )
 
 
-def _step_user_data_connection_bluetooth_schema_factory(address: str = "") -> vol.Schema:
+def _step_user_data_connection_bluetooth_schema_factory(address: str | None = "") -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_BLUETOOTH_ADDRESS, default=address): cv.string,
@@ -85,7 +110,7 @@ def _step_user_data_connection_bluetooth_schema_factory(address: str = "") -> vo
     )
 
 
-def _step_user_data_connection_serial_schema_factory(device: str = "") -> vol.Schema:
+def _step_user_data_connection_serial_schema_factory(device: str | None = "") -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_SERIAL_PORT, default=device): cv.string,
@@ -102,10 +127,11 @@ NODE_SCHEMA = vol.Schema(
 
 
 def _build_add_node_schema(
-    options: dict[str, Any],
-    nodes: dict[int, Any],
+    options: Mapping[str, Any],
+    nodes: Mapping[int, Any],
     node_selection_required: bool = True,  # noqa: FBT001, FBT002
 ) -> vol.Schema:
+    """Offer unselected nodes with fallback labels for missing user metadata."""
     already_selected_node_nums = [el["id"] for el in options[CONF_OPTION_FILTER_NODES]]
     selectable_nodes = {
         node_id: node_info for node_id, node_info in nodes.items() if node_id not in already_selected_node_nums
@@ -116,7 +142,10 @@ def _build_add_node_schema(
     selector_options = [
         SelectOptionDict(
             value=str(node_id),
-            label=f"{node_info['user']['longName']} ({node_info['user']['id']})",
+            label=(
+                f"{node_info.get('user', {}).get('longName') or 'Unknown'} "
+                f"({node_info.get('user', {}).get('id') or node_id})"
+            ),
         )
         for node_id, node_info in sorted(
             selectable_nodes.items(),
@@ -189,8 +218,50 @@ def _build_meshtastic_tcp_schema(
     )
 
 
+def _build_chat_schema(
+    options: dict[str, Any],
+) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_OPTION_CHAT_ENABLE,
+                default=options.get(CONF_OPTION_CHAT_ENABLE, CONF_OPTION_CHAT_ENABLE_DEFAULT),
+            ): cv.boolean,
+            vol.Required(
+                CONF_OPTION_CHAT_REQUIRE_ADMIN,
+                default=options.get(CONF_OPTION_CHAT_REQUIRE_ADMIN, CONF_OPTION_CHAT_REQUIRE_ADMIN_DEFAULT),
+            ): cv.boolean,
+            vol.Required(
+                CONF_OPTION_CHAT_PREFIX_SENDER,
+                default=options.get(CONF_OPTION_CHAT_PREFIX_SENDER, CONF_OPTION_CHAT_PREFIX_SENDER_DEFAULT),
+            ): cv.boolean,
+            vol.Required(
+                CONF_OPTION_CHAT_HISTORY_SIZE,
+                default=options.get(CONF_OPTION_CHAT_HISTORY_SIZE, CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT),
+            ): vol.All(
+                vol.Coerce(int),
+                vol.Range(min=CONF_OPTION_CHAT_HISTORY_SIZE_MIN, max=CONF_OPTION_CHAT_HISTORY_SIZE_MAX),
+            ),
+            vol.Required(
+                CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
+                default=options.get(CONF_OPTION_CHAT_CHANNEL_MANAGEMENT, CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_DEFAULT),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_OFF,
+                        CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ADMIN,
+                        CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ALL,
+                    ],
+                    translation_key="chat_channel_management",
+                    mode=SelectSelectorMode.DROPDOWN,
+                )
+            ),
+        }
+    )
+
+
 async def validate_input_for_connection(
-    hass: HomeAssistant, data: dict[str, Any], *, no_nodes: bool = False
+    hass: HomeAssistant, data: Mapping[str, Any], *, no_nodes: bool = False
 ) -> tuple[Mapping[str, Any], Mapping[int, Mapping[str, Any]]]:
     try:
         async with MeshtasticApiClient(
@@ -236,14 +307,18 @@ async def validate_tcp_proxy_port(hass: HomeAssistant, config_entry: ConfigEntry
     )
     if port_changed:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                if s.connect_ex(("localhost", port)) == 0:
-                    return False
-        except:  # noqa: E722
+            return not await hass.async_add_executor_job(_is_local_port_in_use, port)
+        except Exception:
             _LOGGER.debug("Failed to validate tcp proxy port", exc_info=True)
             return False
 
     return True
+
+
+def _is_local_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(_PORT_PROBE_TIMEOUT_SECONDS)
+        return s.connect_ex(("localhost", port)) == 0
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -254,9 +329,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._bluetooth_discovery_info: BluetoothServiceInfo | None = None
         self._zeroconf_discovery_info: ZeroconfServiceInfo | None = None
         self._usb_discovery_info: UsbServiceInfo | None = None
-        self.user_input_from_step_user: dict = None
-        self.data = {}
-        self.options = {}
+        self.user_input_from_step_user: dict | None = None
+        self.data: dict[str, Any] = {}
+        self.options: dict[str, Any] = {}
+        self.nodes: Mapping[int, Mapping[str, Any]]
 
         self._load_nodes_task: asyncio.Task | None = None
 
@@ -264,12 +340,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, errors: dict[str, str], user_input: dict[str, Any] | None = None, *, no_full_load: bool = False
     ) -> ConfigFlowResult | None:
         try:
+            assert user_input is not None  # noqa: S101 - data.update(None) below would raise
             data = dict(self.data)
             data.update(user_input)
             gateway_node, nodes = await validate_input_for_connection(self.hass, data, no_nodes=no_full_load)
         except CannotConnectError:
             errors["base"] = "cannot_connect"
-        except:  # noqa: E722
+        except Exception:
             _LOGGER.warning("Unexpected exception", exc_info=True)
             errors["base"] = "unknown"
         else:
@@ -290,10 +367,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self,
         user_input: dict[str, Any] | None = None,  # noqa: ARG002
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         return self.async_show_menu(step_id="user", menu_options=["manual_tcp", "manual_bluetooth", "manual_serial"])
 
-    async def async_step_manual_tcp(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_manual_tcp(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         self.data[CONF_CONNECTION_TYPE] = ConnectionType.TCP.value
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -310,7 +387,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_manual_bluetooth(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_manual_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         self.data[CONF_CONNECTION_TYPE] = ConnectionType.BLUETOOTH.value
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -326,7 +403,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_manual_serial(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_manual_serial(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         self.data[CONF_CONNECTION_TYPE] = ConnectionType.SERIAL.value
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -372,6 +449,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_discovery_bluetooth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        assert self._bluetooth_discovery_info is not None  # noqa: S101 - dereferenced on the next line
         title = f"{self._bluetooth_discovery_info.name} ({self._bluetooth_discovery_info.address})"
         errors: dict[str, str] = {}
 
@@ -393,7 +471,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
-    async def async_step_zeroconf(self, discovery_info: zeroconf.ZeroconfServiceInfo) -> ConfigFlowResult:
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
         self._zeroconf_discovery_info = discovery_info
         if discovery_info.type == "_http._tcp.local." and discovery_info.name != "Meshtastic._http._tcp.local.":
             return self.async_abort(reason="not_meshtastic_device")
@@ -431,6 +509,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_discovery_zeroconf_confirm()
 
     async def async_step_discovery_zeroconf_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        assert self._zeroconf_discovery_info is not None  # noqa: S101 - dereferenced on the next line
         title = self._zeroconf_discovery_info.host
         errors: dict[str, str] = {}
 
@@ -482,7 +561,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self.async_step_discovery_usb_confirm()
 
     async def async_step_discovery_usb_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        device_name = self._usb_discovery_info.manufacturer
+        assert self._usb_discovery_info is not None  # noqa: S101 - dereferenced on the next line
+        device_name = cast("str", self._usb_discovery_info.manufacturer)  # None is concatenated below as before
         if self._usb_discovery_info.description:
             device_name += " " + self._usb_discovery_info.description
         title = f"{device_name} ({self._usb_discovery_info.device})"
@@ -507,7 +587,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_node(
         self, user_input: dict[str, Any] | None = None, *, load_nodes: bool = False
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
+        """Save a selected node with its name or number, then continue configuration."""
         errors: dict[str, str] = {}
         if user_input is not None:
             node_id = int(user_input[CONF_OPTION_NODE])
@@ -518,7 +599,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self.options[CONF_OPTION_FILTER_NODES].append(
                     {
                         "id": node_id,
-                        "name": self.nodes[node_id]["user"]["longName"],
+                        "name": (self.nodes[node_id].get("user", {}).get("longName") or str(node_id)),
                     }
                 )
                 if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
@@ -531,7 +612,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = _build_add_node_schema(self.options, self.nodes)
         return self.async_show_form(step_id="node", data_schema=schema, errors=errors)
 
-    async def async_step_notify_platform(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_notify_platform(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             self.options[CONF_OPTION_NOTIFY_PLATFORM] = user_input
@@ -540,7 +621,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = _build_notify_platform_schema(user_input or {})
         return self.async_show_form(step_id="notify_platform", data_schema=schema, errors=errors)
 
-    async def async_step_web_client(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_web_client(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             self.options[CONF_OPTION_WEB_CLIENT] = user_input
@@ -549,7 +630,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = _build_meshtastic_web_schema(user_input or {})
         return self.async_show_form(step_id="web_client", data_schema=schema, errors=errors)
 
-    async def async_step_tcp_proxy(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_tcp_proxy(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
             if not await validate_tcp_proxy_port(self.hass, None, {CONF_OPTION_TCP_PROXY: user_input}):
@@ -557,33 +638,117 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             if not errors:
                 self.options[CONF_OPTION_TCP_PROXY] = user_input
-                return await self._finish_steps()
+                return await self.async_step_chat()
 
         schema = _build_meshtastic_tcp_schema(user_input or {})
         return self.async_show_form(step_id="tcp_proxy", data_schema=schema, errors=errors)
 
+    async def async_step_chat(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            self.options[CONF_OPTION_CHAT] = user_input
+            return await self._finish_steps()
+
+        schema = _build_chat_schema(user_input or {})
+        return self.async_show_form(step_id="chat", data_schema=schema, errors={})
+
     async def _finish_steps(self) -> ConfigFlowResult:
+        """Create the gateway entry with its available name or node number."""
         return self.async_create_entry(
-            title=self.gateway_node["user"]["longName"], data=self.data, options=self.options
+            title=self.gateway_node.get("user", {}).get("longName") or str(self.gateway_node["num"]),
+            data=self.data,
+            options=self.options,
         )
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlowHandler:
-        return OptionsFlowHandler(config_entry)
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlowHandler:  # noqa: ARG004
+        return OptionsFlowHandler()
 
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:  # noqa: ARG002
-        config_entry = self.hass.config_entries.async_get_entry(self.context.get("entry_id"))
+    async def async_step_reconfigure(
+        self,
+        user_input: dict[str, Any] | None = None,  # noqa: ARG002
+    ) -> ConfigFlowResult:
+        return self.async_show_menu(
+            step_id="reconfigure",
+            menu_options=["reconfigure_tcp", "reconfigure_bluetooth", "reconfigure_serial"],
+        )
 
-        self.data.update(config_entry.data)
-        connection_type = config_entry.data[CONF_CONNECTION_TYPE]
-        if connection_type == ConnectionType.TCP.value:
-            return await self.async_step_manual_tcp()
-        if connection_type == ConnectionType.BLUETOOTH.value:
-            return await self.async_step_manual_bluetooth()
-        if connection_type == ConnectionType.SERIAL.value:
-            return await self.async_step_manual_serial()
-        return self.async_abort(reason="invalid_connection_type")
+    async def async_step_reconfigure_tcp(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self._async_reconfigure_connection(
+            ConnectionType.TCP,
+            "reconfigure_tcp",
+            lambda d: _step_user_data_connection_tcp_schema_factory(
+                d.get(CONF_CONNECTION_TCP_HOST, ""), d.get(CONF_CONNECTION_TCP_PORT)
+            ),
+            user_input,
+        )
+
+    async def async_step_reconfigure_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self._async_reconfigure_connection(
+            ConnectionType.BLUETOOTH,
+            "reconfigure_bluetooth",
+            lambda d: _step_user_data_connection_bluetooth_schema_factory(d.get(CONF_CONNECTION_BLUETOOTH_ADDRESS, "")),
+            user_input,
+        )
+
+    async def async_step_reconfigure_serial(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self._async_reconfigure_connection(
+            ConnectionType.SERIAL,
+            "reconfigure_serial",
+            lambda d: _step_user_data_connection_serial_schema_factory(d.get(CONF_CONNECTION_SERIAL_PORT, "")),
+            user_input,
+        )
+
+    async def _async_reconfigure_connection(
+        self,
+        connection_type: ConnectionType,
+        step_id: str,
+        schema_factory: Callable[[Mapping[str, Any]], vol.Schema],
+        user_input: dict[str, Any] | None,
+    ) -> ConfigFlowResult:
+        entry = self._get_reconfigure_entry()
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            # stale keys of the previous connection type must not survive a switch
+            new_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
+            new_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
+            try:
+                # the entry's own client may hold the only API connection, so this can fail until it is released
+                gateway_node, _ = await validate_input_for_connection(self.hass, new_data, no_nodes=True)
+                if not gateway_node.get("num"):
+                    raise CannotConnectError  # noqa: TRY301
+            except CannotConnectError:
+                errors["base"] = "cannot_connect"
+            except Exception:
+                _LOGGER.warning("Unexpected exception", exc_info=True)
+                errors["base"] = "unknown"
+            else:
+                known_num, known_key = _known_gateway_identity(entry)
+                if not is_same_gateway(known_num, known_key, gateway_node):
+                    return self.async_abort(reason="different_device")
+                return self.async_update_reload_and_abort(entry, data=new_data)
+
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=schema_factory(user_input or entry.data),
+            errors=errors,
+        )
+
+
+def _known_gateway_identity(entry: ConfigEntry) -> tuple[int | None, str | None]:
+    """Return the gateway node number and public key last seen by the entry, where known."""
+    runtime_data = getattr(entry, "runtime_data", None)
+    live_node = runtime_data.gateway_node if runtime_data else None
+    known_num = live_node.get("num") if live_node else None
+    if known_num is None and entry.unique_id and entry.unique_id.isdigit():
+        known_num = int(entry.unique_id)
+    known_key = node_public_key(live_node)
+    if known_key is None:
+        known_key = next(
+            (el.get("public_key") for el in entry.options.get(CONF_OPTION_FILTER_NODES, []) if el["id"] == known_num),
+            None,
+        )
+    return known_num, known_key
 
 
 class CannotConnectError(HomeAssistantError):
@@ -591,38 +756,40 @@ class CannotConnectError(HomeAssistantError):
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:  # noqa: ARG002
-        self.options = {}
-        self.nodes = None
+    def __init__(self) -> None:
+        """Initialize options flow."""
+        self.options: dict[str, Any] = {}
+        self.nodes: Mapping[int, Mapping[str, Any]] | None = None
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> dict[str, Any]:  # noqa: PLR0912
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:  # noqa: PLR0912
+        """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
 
-        if (
-            hasattr(self.config_entry, "runtime_data")
-            and self.config_entry.runtime_data
-            and self.config_entry.runtime_data.client
-        ):
-            self.nodes = await self.config_entry.runtime_data.client.async_get_all_nodes()
+        # runtime_data is unset on an entry that never loaded, and None after a failed setup
+        runtime_data = getattr(self.config_entry, "runtime_data", None)
+        if runtime_data and runtime_data.client:
+            self.nodes = await runtime_data.client.async_get_all_nodes()
 
         if self.nodes is None:
             try:
                 _, self.nodes = await validate_input_for_connection(self.hass, self.config_entry.data)
             except CannotConnectError:
                 errors["base"] = "cannot_connect"
-            except:  # noqa: E722
+            except Exception:
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
 
         if errors:
             return self.async_show_form(step_id="init", errors=errors)
 
+        assert self.nodes is not None  # noqa: S101 - dereferenced below; errors is set whenever it stayed None
+
         current_filter_node_option = (
             self.options[CONF_OPTION_FILTER_NODES]
             if CONF_OPTION_FILTER_NODES in self.options
             else self.config_entry.options[CONF_OPTION_FILTER_NODES]
         )
-        all_nodes = {str(k): v["user"]["longName"] for k, v in self.nodes.items()}
+        all_nodes = {str(k): v.get("user", {}).get("longName") or str(k) for k, v in self.nodes.items()}
         already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
@@ -642,7 +809,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 updated_filter_node_option.append(
                     {
                         "id": int(user_input[CONF_OPTION_NODE]),
-                        "name": self.nodes[int(user_input[CONF_OPTION_NODE])]["user"]["longName"],
+                        "name": (
+                            self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
+                            or str(user_input[CONF_OPTION_NODE])
+                        ),
                     }
                 )
 
@@ -656,6 +826,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
             if CONF_OPTION_WEB_CLIENT in user_input:
                 new_data[CONF_OPTION_WEB_CLIENT] = user_input[CONF_OPTION_WEB_CLIENT]
+
+            if CONF_OPTION_CHAT in user_input:
+                new_data[CONF_OPTION_CHAT] = user_input[CONF_OPTION_CHAT]
 
             if CONF_OPTION_TCP_PROXY in user_input:
                 if not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
@@ -690,6 +863,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if CONF_OPTION_TCP_PROXY in self.options
             else self.config_entry.options.get(CONF_OPTION_TCP_PROXY, {})
         )
+        chat_options = (
+            self.options[CONF_OPTION_CHAT]
+            if CONF_OPTION_CHAT in self.options
+            else self.config_entry.options.get(CONF_OPTION_CHAT, {})
+        )
         options_schema = vol.Schema(
             {
                 vol.Required(CONF_OPTION_FILTER_NODES, default=list(selected_nodes.keys())): cv.multi_select(
@@ -708,6 +886,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 ),
                 vol.Required(CONF_OPTION_TCP_PROXY): data_entry_flow.section(
                     _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" in errors}
+                ),
+                vol.Required(CONF_OPTION_CHAT): data_entry_flow.section(
+                    _build_chat_schema(chat_options), {"collapsed": True}
                 ),
             }
         )
